@@ -8,12 +8,18 @@
 //
 // No answer, a slow answer or an answer it cannot read opens nothing.
 //
+// While a person may still use "Continue with Wonder", the request for the
+// app carries who they are in four headers that no visitor can send:
+// x-wonder-access-continue-until, -visitor-name, -visitor-id, -visitor-email.
+// The button for the app's own sign-in page is one line:
+//   <div data-wonder-access-continue></div><script src="/.wonder-access/continue-widget.js" defer></script>
+//
 // BizConnect answers only this file, unchanged, at a version it still
 // accepts. When it asks for a newer one, save the current file from the
 // domain's page in the dashboard.
 
 /** This file's version. It is sent, signed with the app's secret key, with every question. */
-export const WONDER_ACCESS_SDK = "1.0.0";
+export const WONDER_ACCESS_SDK = "1.1.0";
 
 const ASK = "https://api.wonderbizconnect.com/api/access/embed/v1";
 const OWN = "/.wonder-access";
@@ -22,6 +28,13 @@ const PROOF = `${OWN}/domain`;
 const WRAPPER = `${OWN}/wrapper`;
 /** The hosted "Continue with Wonder" page, and where its button posts. */
 const CONTINUE = `${OWN}/continue`;
+/** Whether "Continue with Wonder" may be shown now, and for whom. The button's script reads it. */
+const CONTINUE_STATE = `${OWN}/continue-state`;
+/** Set on the request for the app while "Continue with Wonder" may be shown, and at no other time. The last three are percent-encoded. */
+const UNTIL_HEADER = "x-wonder-access-continue-until";
+const NAME_HEADER = "x-wonder-access-visitor-name";
+const ID_HEADER = "x-wonder-access-visitor-id";
+const EMAIL_HEADER = "x-wonder-access-visitor-email";
 const SDK_HEADER = "x-wonder-access-sdk";
 const SIGNATURE = "x-wonder-access-signature";
 /** Every Wonder Access cookie starts with this. The app never sees one and cannot set one. */
@@ -155,6 +168,13 @@ export function wonderAccessCheck(options) {
     }
     const continuing = url.pathname === CONTINUE;
     if (continuing && typeof options.continueWithWonder !== "function") return { response: plain(404, "") };
+    // An app that did not add it offers nothing, so there is nothing to ask.
+    if (url.pathname === CONTINUE_STATE && typeof options.continueWithWonder !== "function") {
+      if (request.method !== "GET" && request.method !== "HEAD") return { response: plain(405, "") };
+      const response = plain(200, request.method === "HEAD" ? null : '{"active":false,"continuePath":null,"until":null,"visitor":null}');
+      response.headers.set("content-type", "application/json; charset=utf-8");
+      return { response };
+    }
 
     const asked = told(request, url);
     const own = url.pathname === OWN || url.pathname.startsWith(`${OWN}/`);
@@ -189,6 +209,15 @@ export function wonderAccessCheck(options) {
     const theirs = cookies(request, false);
     if (theirs) headers.set("cookie", theirs);
     else headers.delete("cookie");
+    // The 5 minutes after a yes in the Wonder app. Whatever a visitor sent under these names is already gone.
+    const until = answer.continueUntil;
+    const offered = visitor !== null && visitor.method === "wonder" && Number.isFinite(until) && until > (options.now?.() ?? Date.now()) / 1000;
+    if (offered) {
+      headers.set(UNTIL_HEADER, String(until));
+      headers.set(NAME_HEADER, encodeURIComponent(String(visitor.name ?? "")));
+      headers.set(ID_HEADER, encodeURIComponent(visitor.id));
+      headers.set(EMAIL_HEADER, encodeURIComponent(String(visitor.email ?? "")));
+    }
 
     /** The app's headers, without what only Wonder Access may set. */
     const cleaned = (response) => {
@@ -246,12 +275,11 @@ export function wonderAccessCheck(options) {
       return new Response(body, { status: response.status, statusText: response.statusText, headers: out });
     }
 
-    const until = answer.continueUntil;
     return {
       visitor,
       signingIn: answer.signingIn === true,
       // Set while the person may still use "Continue with Wonder": where its page is, and when it ends, in seconds since 1970.
-      continueWithWonder: visitor && Number.isFinite(until) && until > 0 ? { path: CONTINUE, until } : null,
+      continueWithWonder: offered ? { path: CONTINUE, until } : null,
       request: new Request(request, { headers }),
       finish,
     };

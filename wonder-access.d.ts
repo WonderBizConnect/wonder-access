@@ -22,6 +22,39 @@ export interface WonderAccessContinue {
   until: number;
 }
 
+/**
+ * What `GET /.wonder-access/continue-state` answers, never cached. Active only
+ * for a person who passed the blocker with the Wonder app and still has their
+ * 5 minutes. For everyone else every value but `active` is null.
+ *
+ * The button for the app's own sign-in page reads it. One line draws it, with
+ * the person's name and a countdown, and draws nothing when it is not active:
+ *
+ *   <div data-wonder-access-continue></div><script src="/.wonder-access/continue-widget.js" defer></script>
+ *
+ * `data-href` on the div names another path on the same host to post to.
+ * Left out: `/.wonder-access/continue`.
+ */
+export interface WonderAccessContinueState {
+  active: boolean;
+  continuePath: string | null;
+  /** When it ends, in seconds since 1970. */
+  until: number | null;
+  visitor: { name: string; id: string; email: string } | null;
+}
+
+/**
+ * On the request for the app while "Continue with Wonder" may be shown, and
+ * at no other time. The wrapper removes every `x-wonder-` header a visitor
+ * sends, so these are safe to read. The name, the ID and the email are
+ * percent-encoded: read them with `decodeURIComponent`.
+ */
+export type WonderAccessHandoffHeader =
+  | "x-wonder-access-continue-until"
+  | "x-wonder-access-visitor-name"
+  | "x-wonder-access-visitor-id"
+  | "x-wonder-access-visitor-email";
+
 /** What the app is told beside the visitor. */
 export interface WonderAccessState {
   /** True while the person still has to finish the app's own sign-in. */
@@ -70,7 +103,7 @@ export type WonderAccessResult =
       /** True while the person still has to finish the app's own sign-in. */
       signingIn: boolean;
       continueWithWonder: WonderAccessContinue | null;
-      /** The request for the app: no Wonder Access cookie, no identity header from outside. */
+      /** The request for the app: no Wonder Access cookie, no identity header from outside, and the four `WonderAccessHandoffHeader`s while they apply. */
       request: Request;
       /** Give it the app's answer, and send what it returns. */
       finish: (response: Response) => Promise<Response>;

@@ -1,16 +1,19 @@
-# Wonder Access (SDK 1.0.0)
+# Wonder Access (SDK 1.1.0)
 
 Official thin wrapper and embed snippets for **Wonder Access** same-host protection and **Continue with Wonder** sign-in handoff.
+
+SDK `1.1.0` is backward compatible with `1.0.0`. WonderBizConnect still accepts `1.0.0`, so apps already on `1.0.0` keep working until they copy the new file.
 
 ## Why use the official thin wrapper?
 
 - **Hosted gate UI:** The wrapper (`wonder-access.js`) delegates gate decisions and rendering to WonderBizConnect (`POST /api/access/embed/v1`), so UI, language, timeout, and logging improvements roll out automatically without re-copying bundles.
-- **Strict protocol enforcement:** Every request carries the signed SDK version (`1.0.0`). Missing, unknown, or outdated versions are rejected (`426`), responses from BizConnect are cryptographically verified, and BizConnect probes `/.wonder-access/wrapper` before starting a sign-in.
+- **Strict protocol enforcement:** Every request carries the signed SDK version (`1.1.0`). Missing, unknown, or outdated versions are rejected (`426`), responses from BizConnect are cryptographically verified, and BizConnect probes `/.wonder-access/wrapper` before starting a sign-in.
 - **5-minute "Continue with Wonder" handoff:** After a visitor approves in the Wonder app, apps with their own sign-in get a 5-minute window (`continueWithWonder: { path: "/.wonder-access/continue", until }`) to sign in immediately as that exact Wonder account—with no second QR scan and no switching accounts. If they don't sign in within 5 minutes, the pass expires and they return to the blocker.
+- **Verified headers, set by the wrapper:** While that window is open, the request passed to your app carries `x-wonder-access-continue-until`, `x-wonder-access-visitor-name`, `x-wonder-access-visitor-id`, and `x-wonder-access-visitor-email`. Any `x-wonder-access-*` or `x-wonder-*` header a visitor sends is removed first. The name, ID, and email are percent-encoded; read them with `decodeURIComponent`.
 
 ## Files
 
-- `wonder-access.js` — Zero-dependency ES module wrapper (SDK `1.0.0`).
+- `wonder-access.js` — Zero-dependency ES module wrapper (SDK `1.1.0`).
 - `wonder-access.d.ts` — TypeScript definitions.
 
 ## Quick Start (Cloudflare Workers)
@@ -43,13 +46,9 @@ export default {
           headers: { location: "/", "set-cookie": cookie },
         });
       },
-      app: (checked, visitor, state) => {
-        const headers = new Headers(checked.headers);
-        if (state.continueWithWonder) {
-          headers.set("x-wonder-access-continue-until", String(state.continueWithWonder.until));
-        }
-        return app.fetch(new Request(checked, { headers }), env, ctx);
-      },
+      // checked is the request after Wonder Access. Inside the 5 minutes it already
+      // carries the verified x-wonder-access-continue-until and visitor headers.
+      app: (checked, visitor, state) => app.fetch(checked, env, ctx),
     })(request);
   },
 };
@@ -67,23 +66,15 @@ export default {
 
 ## Continue with Wonder button (for apps with their own sign-in)
 
-When `x-wonder-access-continue-until` is present on a request, render the button and 5-minute countdown on your sign-in page:
+Drop this one line on your sign-in page:
 
 ```html
-<a id="wonder-continue" href="/.wonder-access/continue" data-until="UNTIL">Continue with Wonder</a>
-<span id="wonder-left"></span>
-<script>
-  const link = document.getElementById("wonder-continue");
-  const left = document.getElementById("wonder-left");
-  const tick = () => {
-    const seconds = Math.max(0, Math.ceil(Number(link.dataset.until) - Date.now() / 1000));
-    left.textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
-    if (seconds <= 0) location.reload();
-    else setTimeout(tick, 500);
-  };
-  tick();
-</script>
+<div data-wonder-access-continue></div><script src="/.wonder-access/continue-widget.js" defer></script>
 ```
+
+The widget shows **"Continue as <Name> with Wonder (4:59)"** with a live countdown, signs the person in immediately on click, and draws nothing when there is no active handoff. At `0:00` it shows the brief timeout notice for 3 seconds, then reloads to the generic Wonder Access blocker. Optional `data-href` on the div posts to another path on the same host; the default is `/.wonder-access/continue`.
+
+The widget reads `GET /.wonder-access/continue-state`, which answers `{ active, continuePath, until, visitor: { name, id, email } }` with `cache-control: no-store`, and names the visitor only for a verified Wonder Access visitor inside the 5-minute window.
 
 If a visitor signs in with another method (such as a passkey) instead of clicking **Continue with Wonder**, return `x-wonder-access-signed-in: 1` on your sign-in response (or call `check.signedIn(request)` when using `wonderAccessCheck`) so Wonder Access extends their 5-minute pass to 24 hours.
 
