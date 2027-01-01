@@ -97,7 +97,10 @@ export interface WonderAccessOriginSettings {
   now?: () => number;
   /**
    * Remembers a nonce until `until` (seconds since 1970) and answers false when it was shown before.
-   * Left out: a request copied in transit can be sent again for up to 60 seconds, to the same method and path.
+   * Left out: each signed request is still taken once, by a memory inside this process of up to
+   * 10,000 nonces. That memory is not shared, so an origin with more than one instance should give
+   * a `seen` backed by a store they all share (Redis, KV, D1): without it, a request copied in
+   * transit can be sent once to each other instance for up to 60 seconds, to the same method and path.
    */
   seen?: (nonce: string, until: number) => boolean | Promise<boolean>;
 }
@@ -112,7 +115,9 @@ export function wonderAccessOriginKey(settings: { host: string; secretKey: strin
 /**
  * For an origin behind the wrapper: who Wonder Access let in for this very
  * request, or null. Refuse a request that gives null, so nobody can reach the
- * origin around Wonder Access.
+ * origin around Wonder Access. The same signed request gives null the second
+ * time: replay protection is on by default for each instance, and `seen`
+ * makes it hold across instances.
  */
 export function verifyWonderAccessOrigin(
   request: { url: string; method: string; headers: { get(name: string): string | null } },

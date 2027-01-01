@@ -1,20 +1,20 @@
-# Wonder Access (SDK 1.8.0)
+# Wonder Access (SDK 1.9.0)
 
 Official thin wrapper and embed snippets for **Wonder Access** same-host protection and **Continue with Wonder** sign-in handoff.
 
-SDK `1.8.0` is backward compatible with earlier wrapper versions, including `1.1.0` and `1.0.0`. WonderBizConnect still accepts those older files, so apps already on them keep working until they copy the new file. Features added after a file's version need the current copy.
+SDK `1.9.0` is backward compatible with earlier wrapper versions, including `1.1.0` and `1.0.0`. WonderBizConnect still accepts those older files, so apps already on them keep working until they copy the new file. Features added after a file's version need the current copy.
 
 ## Why use the official thin wrapper?
 
 - **Hosted gate UI:** The wrapper (`wonder-access.js`) delegates gate decisions and rendering to WonderBizConnect (`POST /api/access/embed/v1`), so UI, language, timeout, and logging improvements roll out automatically without re-copying bundles.
-- **Strict protocol enforcement:** Every request carries the signed SDK version (`1.8.0`). Missing, unknown, or outdated versions are rejected (`426`), responses from BizConnect are cryptographically verified, and BizConnect probes `/.wonder-access/wrapper` before starting a sign-in.
+- **Strict protocol enforcement:** Every request carries the signed SDK version (`1.9.0`). Missing, unknown, or outdated versions are rejected (`426`), responses from BizConnect are cryptographically verified, and BizConnect probes `/.wonder-access/wrapper` before starting a sign-in.
 - **5-minute "Continue with Wonder" handoff:** After a visitor approves in the Wonder app, apps with their own sign-in get a 5-minute window (`continueWithWonder: { path: "/.wonder-access/continue", until }`) to sign in immediately as that exact Wonder account—with no second QR scan and no switching accounts. If they don't sign in within 5 minutes, the pass expires and they return to the blocker.
 - **Verified headers, set by the wrapper:** While that window is open, the request passed to your app carries `x-wonder-access-continue-until`, `x-wonder-access-visitor-name`, `x-wonder-access-visitor-id`, and `x-wonder-access-visitor-email`. Any `x-wonder-access-*` or `x-wonder-*` header a visitor sends is removed first. The name, ID, and email are percent-encoded; read them with `decodeURIComponent`.
 
 ## Files
 
-- `wonder-access.js` — Zero-dependency ES module wrapper (SDK `1.8.0`). SHA-256 `88722bf85c03d77471732f476221b5d62baa04269235baa31d85b414b2fc7f39`.
-- `wonder-access.d.ts` — TypeScript definitions. SHA-256 `326c92455a6ad4cbedddeeb19fb9742126d0c319425d9ae711a00640ba6227ac`.
+- `wonder-access.js` — Zero-dependency ES module wrapper (SDK `1.9.0`). SHA-256 `8f772647714ce0acecc375aa49bfeab87d88a6b8e7449d12c862f9b50f185b06`.
+- `wonder-access.d.ts` — TypeScript definitions. SHA-256 `6c09b7fbb1cc36d39cadfe4635af4c6c4902f150a52635b764ebe8213440e72e`.
 
 Download the current files unchanged from https://wonderbizconnect.com/wonder-access.js and https://wonderbizconnect.com/wonder-access.d.ts. Do not edit the wrapper: BizConnect answers only the official file.
 
@@ -90,11 +90,20 @@ The pipeline asks its provider for an OIDC ID token whose audience is `https://{
 
 Add no path exception and no bypass to the app. The wrapper holds no list: it asks BizConnect about every request and sends the Bearer token to BizConnect only when BizConnect says that method and path are listed. A copy of the file older than `1.8.0` keeps a listed callback closed, so save the current file before listing one.
 
+## Replay protection and the visitor's address (SDK 1.9.0)
+
+The wrapper tells BizConnect the visitor's address and country (`cf-connecting-ip`, `cf-ipcountry`) only when it runs on Cloudflare, where the request carries Cloudflare's own `request.cf` object. On any other server (Node, Express, Next.js, Vercel, Bun, Deno) a visitor could write those headers, so the wrapper leaves them out, and BizConnect does not believe them from a `1.9.0` wrapper that sends no Cloudflare place: the address is then unknown, and is not shown in the top bar or in the sign-in email.
+
+BizConnect takes each signed question of the wrapper once: the same one sent again within its 5 minutes is answered `401`, and a new question is answered as always. `verifyWonderAccessOrigin` takes each signed request once by default: replay protection is on for each instance, which remembers up to 10,000 nonces until they run out. An origin with more than one instance should pass `seen`, backed by a store they all share (Redis, KV, D1), because one instance's memory is not another's. Nothing to write in the app: save the current file.
+
+Do not strip `sec-ch-ua-*`, `cf-connecting-ip`, or `cf-ipcountry` before the wrapper. On Cloudflare the current file passes on what the server knows about the visitor (`request.cf`) and the browser's own `sec-ch-ua-` headers for the sign-in alert email.
+
 ## Changes since 1.1.0
 
 | Version | What it added |
 | --- | --- |
-| 1.8.0 (current) | Allowed callbacks: a pipeline's call to an address an admin listed in HQ is opened by its provider's signed token. The file sends the token to BizConnect only when BizConnect asks for it. |
+| 1.9.0 (current) | Hardening: the visitor's address and country are told to BizConnect only on Cloudflare (`request.cf`), each signed question is taken once, and `verifyWonderAccessOrigin` refuses a signed request sent again, by default. |
+| 1.8.0 | Allowed callbacks: a pipeline's call to an address an admin listed in HQ is opened by its provider's signed token. The file sends the token to BizConnect only when BizConnect asks for it. |
 | 1.7.0 | Inactivity auto-logout: the top bar signs a person out after the domain's time with no activity, with nothing to add. The file also hands a middleware `idleMinutes` and has `wonderAccessIdleWatch` for a page that gets no bar. |
 | 1.6.0 | Signed headers: with Signed headers on for the domain, every request the wrapper passes on carries `x-wonder-access-verified` and its HMAC-SHA256 signature, and `verifyWonderAccessOrigin` and `wonderAccessOriginKey` are in the same file. Off by default. |
 | 1.5.0 | One sign-out for the app and Wonder Access: `x-wonder-access-signed-out: 1` on the answer that ends the app's own session, and `check.signedOut(request)` for a middleware. |
