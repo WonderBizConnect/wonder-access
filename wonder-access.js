@@ -14,12 +14,31 @@
 // The button for the app's own sign-in page is one line:
 //   <div data-wonder-access-continue></div><script src="/.wonder-access/continue-widget.js" defer></script>
 //
+// "Sign out" in the app ends Wonder Access too: set x-wonder-access-signed-out: 1
+// on the answer that ends the app's own session. The next page is the blocker.
+//
+// A server behind this file (an origin) can tell that a request really came
+// through Wonder Access. When "Signed headers" is on for the domain, the
+// request for the app carries x-wonder-access-verified and
+// x-wonder-access-verified-signature: who was let in, for which host, method
+// and path, and when, signed with HMAC-SHA256. The origin checks them with
+// verifyWonderAccessOrigin() below and refuses everything else. Its key comes
+// from wonderAccessOriginKey(): it is made from the app's secret key and the
+// host, so the origin never holds the secret key itself.
+//
+// "Inactivity auto-logout" is the domain's own setting in the dashboard. The
+// navy bar carries its watcher, so a wrapped app has nothing to add. An app
+// whose pages get no bar (the check runs as a middleware, or the bar is not
+// allowed by the site's own policy) is told the minutes as `idleMinutes` and
+// runs wonderAccessIdleWatch({ minutes }) below in its own page. BizConnect
+// ends a session nobody used for that long whatever a browser does.
+//
 // BizConnect answers only this file, unchanged, at a version it still
 // accepts. When it asks for a newer one, save the current file from the
 // domain's page in the dashboard.
 
 /** This file's version. It is sent, signed with the app's secret key, with every question. */
-export const WONDER_ACCESS_SDK = "1.1.0";
+export const WONDER_ACCESS_SDK = "1.8.0";
 
 const ASK = "https://api.wonderbizconnect.com/api/access/embed/v1";
 const OWN = "/.wonder-access";
@@ -37,16 +56,24 @@ const ID_HEADER = "x-wonder-access-visitor-id";
 const EMAIL_HEADER = "x-wonder-access-visitor-email";
 const SDK_HEADER = "x-wonder-access-sdk";
 const SIGNATURE = "x-wonder-access-signature";
+/** Set on the request for the app when "Signed headers" is on for the domain: what was let in, and its HMAC-SHA256 signature. */
+const VERIFIED = "x-wonder-access-verified";
+const VERIFIED_SIGNATURE = "x-wonder-access-verified-signature";
+/** A signed request is good for this long, and may be this far ahead of the origin's clock. In seconds. */
+const VERIFIED_SECONDS = 60;
+const VERIFIED_AHEAD = 30;
 /** Every Wonder Access cookie starts with this. The app never sees one and cannot set one. */
 const COOKIES = "__Host-wonder_access";
 const SIGNED_IN = "x-wonder-access-signed-in";
+/** Set by the app on the answer that signs a person out. Their Wonder Access session ends with it. */
+const SIGNED_OUT = "x-wonder-access-signed-out";
 const HOST = /^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/;
 /** What BizConnect is told about a request, with the browser's own "sec-" headers. Never the app's cookies, its address after "?" or its body. */
 const TOLD = ["accept", "accept-language", "origin", "upgrade", "user-agent", "cf-connecting-ip", "cf-ipcountry", "x-wonder-access-key"];
 /** Headers that claim who someone is. A visitor can send any of them, so none reaches the app. */
 const IDENTITY = [/^x-wonder-/, /^x-forwarded-(user|email|groups|preferred-username)$/, /^x-remote-/, /^remote-user$/, /^x-auth-/, /^x-user(-.*)?$/];
 /** What BizConnect is told about the app's answer, when it asks. Never the answer itself. */
-const SEEN = ["content-type", "content-length", "content-encoding", "content-security-policy", SIGNED_IN];
+const SEEN = ["content-type", "content-length", "content-encoding", "content-security-policy", SIGNED_IN, SIGNED_OUT];
 
 const plain = (status, words) =>
   new Response(words, {
@@ -65,6 +92,140 @@ const same = (one, two) => {
   for (let i = 0; i < one.length; i += 1) differs |= one.charCodeAt(i) ^ two.charCodeAt(i);
   return differs === 0;
 };
+
+const base64url = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const hmac = async (secret, words) => {
+  const key = await crypto.subtle.importKey("raw", utf8.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8.encode(words)));
+};
+
+/**
+ * The key an origin checks signed headers with: 64 hex characters, made from
+ * the app's secret key and the host. Work it out once, where the secret key
+ * is, and keep it in the origin's own settings. It asks BizConnect nothing
+ * and opens nothing there. A new secret key makes a new origin key.
+ */
+export async function wonderAccessOriginKey(settings) {
+  const host = String(settings?.host ?? "").trim().toLowerCase();
+  if (!HOST.test(host) || typeof settings.secretKey !== "string" || settings.secretKey === "") throw new Error("wonderAccessOriginKey needs the host and the app's secret key.");
+  return hex(await hmac(settings.secretKey, `wonder-access-origin-key\n${host}`));
+}
+
+/**
+ * For an origin: who Wonder Access let in for this very request, or null.
+ * Null unless both headers are there, the signature is right for one of the
+ * origin keys, the host, method and path are this request's, and it was
+ * signed at most 60 seconds ago. Refuse a request that gives null.
+ * `seen(nonce, until)`, when given, is asked once for each good request and
+ * answers false for a nonce it was shown before: with it nothing is taken twice.
+ */
+export async function verifyWonderAccessOrigin(request, settings) {
+  try {
+    const payload = request.headers.get(VERIFIED) ?? "";
+    const mark = request.headers.get(VERIFIED_SIGNATURE) ?? "";
+    const host = String(settings?.host ?? "").trim().toLowerCase();
+    const keys = (Array.isArray(settings?.originKey) ? settings.originKey : [settings?.originKey]).filter((key) => typeof key === "string" && /^[0-9a-f]{64}$/.test(key));
+    if (!/^[A-Za-z0-9_-]{1,4000}$/.test(payload) || !/^[A-Za-z0-9_-]{43}$/.test(mark) || !HOST.test(host) || keys.length === 0) return null;
+    let signed = false;
+    for (const key of keys) if (same(base64url(await hmac(key, `wonder-access-verified\n${payload}`)), mark)) signed = true;
+    if (!signed) return null;
+    const raw = atob(payload.replace(/-/g, "+").replace(/_/g, "/"));
+    const said = JSON.parse(new TextDecoder().decode(Uint8Array.from(raw, (letter) => letter.charCodeAt(0))));
+    if (typeof said !== "object" || said === null || said.v !== 1 || said.host !== host) return null;
+    if (said.method !== request.method || said.path !== new URL(request.url).pathname) return null;
+    const now = Math.floor((settings.now?.() ?? Date.now()) / 1000);
+    if (!Number.isInteger(said.time) || said.time > now + VERIFIED_AHEAD || now - said.time > VERIFIED_SECONDS) return null;
+    if (typeof said.nonce !== "string" || !/^[0-9a-f]{32}$/.test(said.nonce)) return null;
+    const visitor = said.visitor ?? null;
+    if (visitor !== null && (typeof visitor !== "object" || typeof visitor.id !== "string" || visitor.id === "")) return null;
+    if (typeof settings.seen === "function" && (await settings.seen(said.nonce, said.time + VERIFIED_SECONDS + VERIFIED_AHEAD)) === false) return null;
+    return { visitor, host, method: said.method, path: said.path, signedAt: said.time, nonce: said.nonce };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * For a browser, not for the server: signs the person out of Wonder Access
+ * after `minutes` (5 to 720) with no pointer, key, scroll or touch in any tab
+ * of this site. Tabs tell each other through localStorage. At that time it
+ * posts to /.wonder-access/sign-out, sends the window the event
+ * "wonder-access:signed-out" and loads the page again, which is then the
+ * blocker. It does nothing for a number outside 5 to 720, and nothing twice.
+ * It names nothing outside itself, so a page may also send it as text.
+ */
+export function wonderAccessIdleWatch(settings) {
+  var w = window;
+  var minutes = Number(settings && settings.minutes);
+  if (!(minutes >= 5 && minutes <= 720) || w.wonderAccessIdle) return;
+  w.wonderAccessIdle = true;
+  var limit = minutes * 60000;
+  var key = "wonder-access:active";
+  var gone = "wonder-access:signed-out";
+  var last = Date.now();
+  var wrote = 0;
+  var leaving = false;
+  var left = false;
+  function kept() {
+    try {
+      var at = Number(w.localStorage.getItem(key));
+      return at > 0 && at <= Date.now() + 5000 ? at : 0;
+    } catch (error) {
+      return 0;
+    }
+  }
+  function keep(name, at) {
+    try {
+      w.localStorage.setItem(name, String(at));
+    } catch (error) {
+      return;
+    }
+  }
+  function leave() {
+    if (left) return;
+    left = true;
+    try {
+      w.dispatchEvent(new w.CustomEvent(gone, { detail: { reason: "inactive" } }));
+    } catch (error) {
+      left = true;
+    }
+    w.location.reload();
+  }
+  function out() {
+    if (leaving) return;
+    leaving = true;
+    keep(gone, Date.now());
+    try {
+      w.fetch("/.wonder-access/sign-out", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "content-type": "application/json" }, body: "{}" }).then(leave, leave);
+    } catch (error) {
+      leave();
+    }
+  }
+  function check() {
+    if (Date.now() - Math.max(last, kept()) >= limit) out();
+  }
+  function active() {
+    var now = Date.now();
+    if (now - Math.max(last, kept()) >= limit) return out();
+    last = now;
+    if (now - wrote >= 5000) {
+      wrote = now;
+      keep(key, now);
+    }
+  }
+  ["pointerdown", "pointermove", "keydown", "wheel", "scroll", "touchstart"].forEach(function (name) {
+    w.addEventListener(name, active, { capture: true, passive: true });
+  });
+  w.document.addEventListener("visibilitychange", function () {
+    if (w.document.visibilityState === "visible") active();
+  });
+  w.addEventListener("focus", active);
+  w.addEventListener("storage", function (event) {
+    if (event.key === gone && event.newValue) leave();
+  });
+  active();
+  w.setInterval(check, 15000);
+}
 
 const cookies = (request, ours) =>
   (request.headers.get("cookie") ?? "")
@@ -86,6 +247,7 @@ export function wonderAccessCheck(options) {
   const send = options.send ?? ((request) => fetch(request));
   const wait = options.timeoutMs >= 100 && options.timeoutMs <= 10000 ? options.timeoutMs : 3000;
   let key;
+  const originKeys = {};
 
   /** Signed with the app's secret key, which never leaves this server except to BizConnect. */
   async function sign(...lines) {
@@ -130,6 +292,25 @@ export function wonderAccessCheck(options) {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /** Where Cloudflare says the visitor is, from its own object on the request this server received. Never from a header. */
+  function place(request) {
+    const cf = request.cf;
+    if (typeof cf !== "object" || cf === null) return null;
+    const out = {};
+    for (const [name, from] of [
+      ["city", "city"],
+      ["region", "region"],
+      ["country", "country"],
+      ["timeZone", "timezone"],
+      ["network", "asOrganization"],
+      ["postalCode", "postalCode"],
+      ["colo", "colo"],
+    ])
+      if (typeof cf[from] === "string" && cf[from] !== "") out[name] = cf[from].slice(0, 80);
+    if (Number.isInteger(cf.asn) && cf.asn > 0) out.asn = `AS${cf.asn}`;
+    return Object.keys(out).length > 0 ? out : null;
   }
 
   function told(request, url) {
@@ -179,8 +360,21 @@ export function wonderAccessCheck(options) {
     const asked = told(request, url);
     const own = url.pathname === OWN || url.pathname.startsWith(`${OWN}/`);
     // Only the blocker's own short calls carry a body to BizConnect. The app's never do.
-    if (own && request.method === "POST") asked.body = (await request.text()).slice(0, 2000);
-    const answer = await ask(asked, own && request.method === "POST");
+    if (own && request.method === "POST") {
+      asked.body = (await request.text()).slice(0, 2000);
+      // For the sign-in email: it says where the browser that signed in was.
+      const where = place(request);
+      if (where) asked.place = where;
+    }
+    let answer = await ask(asked, own && request.method === "POST");
+
+    // An allowed callback of this domain: BizConnect asked for the caller's token, and it alone may open the address.
+    if (answer?.do === "token") {
+      const sent = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/i.exec(request.headers.get("authorization") ?? "");
+      if (own || !sent || sent[1].length > 8192) return { response: plain(401, "") };
+      answer = await ask({ ...asked, step: "callback", token: sent[1] });
+      if (answer?.do === "pass" && answer.visitor !== null) return { response: shut() };
+    }
 
     if (answer?.do === "respond") {
       const status = answer.status;
@@ -219,12 +413,24 @@ export function wonderAccessCheck(options) {
       headers.set(EMAIL_HEADER, encodeURIComponent(String(visitor.email ?? "")));
     }
 
+    // "Signed headers" is on for this domain: the origin can check that this request came through Wonder Access, for whom, and when.
+    if (answer.sign === true) {
+      const who = visitor === null ? null : { id: visitor.id, email: String(visitor.email ?? ""), name: String(visitor.name ?? ""), ekyc: visitor.ekyc === true, method: visitor.method ?? null, signedInAt: visitor.signedInAt ?? null };
+      const payload = base64url(
+        utf8.encode(JSON.stringify({ v: 1, host, method: request.method, path: url.pathname, time: Math.floor((options.now?.() ?? Date.now()) / 1000), nonce: hex(crypto.getRandomValues(new Uint8Array(16))), visitor: who })),
+      );
+      originKeys[host] ??= wonderAccessOriginKey({ host, secretKey: options.secretKey });
+      headers.set(VERIFIED, payload);
+      headers.set(VERIFIED_SIGNATURE, base64url(await hmac(await originKeys[host], `wonder-access-verified\n${payload}`)));
+    }
+
     /** The app's headers, without what only Wonder Access may set. */
     const cleaned = (response) => {
       const out = new Headers(response.headers);
       out.delete("set-cookie");
       for (const cookie of response.headers.getSetCookie()) if (!cookie.trimStart().startsWith(COOKIES)) out.append("set-cookie", cookie);
       out.delete(SIGNED_IN);
+      out.delete(SIGNED_OUT);
       // What a signed-in person sees is never kept by anyone in between.
       if (visitor) out.set("cache-control", "no-store");
       return out;
@@ -251,7 +457,8 @@ export function wonderAccessCheck(options) {
       if (response.status === 101) return response;
       const out = cleaned(response);
       let body = response.body;
-      if (answer.after === true) {
+      // Signed out of the app: BizConnect ends the Wonder Access session and clears its cookies.
+      if (answer.after === true || response.headers.get(SIGNED_OUT) === "1") {
         const seen = {};
         for (const name of SEEN) {
           const value = response.headers.get(name);
@@ -259,14 +466,23 @@ export function wonderAccessCheck(options) {
         }
         const more = await ask({ ...asked, step: "response", response: { status: response.status, headers: seen } });
         for (const cookie of Array.isArray(more?.setCookies) ? more.setCookies : []) if (typeof cookie === "string" && cookie.startsWith(COOKIES)) out.append("set-cookie", cookie);
-        // The navy bar, once, on the first whole page after sign-in. Its words and style are BizConnect's.
+        // The navy bar, on a whole page. Its words, its style and where it goes are BizConnect's.
         if (typeof more?.bar === "string" && response.body !== null) {
           const page = await response.text();
           const end = page.toLowerCase().lastIndexOf("</body>");
           const whole = /^\s*(<!--[\s\S]*?-->\s*)*<(!doctype html|html[\s>])/i.test(page) && end > 0;
           body = page;
-          if (whole && !page.includes('id="wonder-access-bar"')) {
-            body = page.slice(0, end) + more.bar + page.slice(end);
+          let at = end;
+          // First in the body: it pushes the app's own header down and never lies over it.
+          if (more.barAt === "start") {
+            const head = page.toLowerCase().indexOf("</head>");
+            const from = head < 0 ? 0 : head;
+            const open = /<body(?:\s(?:[^>"']|"[^"]*"|'[^']*')*)?>/i.exec(page.slice(from));
+            const start = open ? from + open.index + open[0].length : -1;
+            at = start <= end ? start : -1;
+          }
+          if (whole && at >= 0 && !page.includes('id="wonder-access-bar"')) {
+            body = page.slice(0, at) + more.bar + page.slice(at);
             out.delete("content-length");
             out.delete("etag");
           }
@@ -277,6 +493,8 @@ export function wonderAccessCheck(options) {
 
     return {
       visitor,
+      // The domain's "Inactivity auto-logout" in minutes, or null when it is off. For a page that runs wonderAccessIdleWatch itself.
+      idleMinutes: visitor !== null && Number.isInteger(answer.idleMinutes) && answer.idleMinutes >= 5 && answer.idleMinutes <= 720 ? answer.idleMinutes : null,
       signingIn: answer.signingIn === true,
       // Set while the person may still use "Continue with Wonder": where its page is, and when it ends, in seconds since 1970.
       continueWithWonder: offered ? { path: CONTINUE, until } : null,
@@ -291,6 +509,15 @@ export function wonderAccessCheck(options) {
     if (!ready || !hosts.includes(url.hostname.toLowerCase())) return false;
     const more = await ask({ ...told(request, url), step: "response", response: { status: 204, headers: { [SIGNED_IN]: "1" } } });
     return more?.do === "after";
+  };
+
+  /** The app signed this person out: their Wonder Access session ends too. Gives the Set-Cookie lines for the app's answer, or null. */
+  check.signedOut = async (request) => {
+    const url = new URL(request.url);
+    if (!ready || !hosts.includes(url.hostname.toLowerCase())) return null;
+    const more = await ask({ ...told(request, url), step: "response", response: { status: 204, headers: { [SIGNED_OUT]: "1" } } });
+    if (more?.do !== "after" || !Array.isArray(more.setCookies)) return null;
+    return more.setCookies.filter((cookie) => typeof cookie === "string" && cookie.startsWith(COOKIES));
   };
 
   return check;
@@ -308,7 +535,7 @@ export function wonderAccess(options) {
       if (result.response) return result.response;
       let response;
       try {
-        response = await options.app(result.request, result.visitor, { signingIn: result.signingIn, continueWithWonder: result.continueWithWonder });
+        response = await options.app(result.request, result.visitor, { signingIn: result.signingIn, continueWithWonder: result.continueWithWonder, idleMinutes: result.idleMinutes });
       } catch {
         return plain(502, "");
       }
