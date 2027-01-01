@@ -11,7 +11,7 @@ export interface WonderAccessVisitor {
   /** When they passed the blocker, in seconds since 1970. */
   signedInAt: number;
   /** "wonder": a yes in the Wonder app. "email": a 6-digit code, which proves the address and nothing more. */
-  method: "wonder" | "email";
+  method: "wonder" | "email" | "email_password" | "phone_password";
 }
 
 /** Set while the person may still use "Continue with Wonder". */
@@ -55,11 +55,77 @@ export type WonderAccessHandoffHeader =
   | "x-wonder-access-visitor-id"
   | "x-wonder-access-visitor-email";
 
+/**
+ * "Sign out" in the app signs the person out of Wonder Access too. Set
+ * `x-wonder-access-signed-out: 1` on the answer that ends the app's own
+ * session, and keep that answer behind the app's own CSRF check. The wrapper
+ * takes the header off, the Wonder Access session ends and its cookies are
+ * cleared, so the next page is the blocker. From a browser the same is one
+ * same-origin call: `POST /.wonder-access/sign-out` with the body `{}`.
+ */
+export type WonderAccessSignedOutHeader = "x-wonder-access-signed-out";
+
+/**
+ * On the request for the app when "Signed headers" is on for the domain in
+ * BizConnect, for every request Wonder Access let in. `x-wonder-access-verified`
+ * is base64url JSON: `{ v: 1, host, method, path, time, nonce, visitor }`.
+ * `x-wonder-access-verified-signature` is the base64url HMAC-SHA256 of
+ * `"wonder-access-verified\n" + that header`, keyed with the origin key as
+ * text. An origin checks both with `verifyWonderAccessOrigin`.
+ */
+export type WonderAccessVerifiedHeader = "x-wonder-access-verified" | "x-wonder-access-verified-signature";
+
+/** What an origin learns from a request with good signed headers. */
+export interface WonderAccessVerified {
+  /** Who was let in. Null only while Wonder Access is off for the host. */
+  visitor: WonderAccessVisitor | null;
+  host: string;
+  method: string;
+  path: string;
+  /** When the wrapper signed it, in seconds since 1970. */
+  signedAt: number;
+  /** 32 hex characters, new for every request. */
+  nonce: string;
+}
+
+export interface WonderAccessOriginSettings {
+  /** The public host people type, as in BizConnect. Not the origin's own address. */
+  host: string;
+  /** The origin key from `wonderAccessOriginKey`. Give two while the app's secret key is being replaced. */
+  originKey: string | readonly string[];
+  /** The time, in milliseconds since 1970. Left out: the server's own clock, which must be right to within 30 seconds. */
+  now?: () => number;
+  /**
+   * Remembers a nonce until `until` (seconds since 1970) and answers false when it was shown before.
+   * Left out: a request copied in transit can be sent again for up to 60 seconds, to the same method and path.
+   */
+  seen?: (nonce: string, until: number) => boolean | Promise<boolean>;
+}
+
+/**
+ * The key an origin checks signed headers with: 64 hex characters, made from
+ * the app's secret key and the host with HMAC-SHA256. Work it out once where
+ * the secret key is and keep it in the origin's own settings, never in a page.
+ */
+export function wonderAccessOriginKey(settings: { host: string; secretKey: string }): Promise<string>;
+
+/**
+ * For an origin behind the wrapper: who Wonder Access let in for this very
+ * request, or null. Refuse a request that gives null, so nobody can reach the
+ * origin around Wonder Access.
+ */
+export function verifyWonderAccessOrigin(
+  request: { url: string; method: string; headers: { get(name: string): string | null } },
+  settings: WonderAccessOriginSettings,
+): Promise<WonderAccessVerified | null>;
+
 /** What the app is told beside the visitor. */
 export interface WonderAccessState {
   /** True while the person still has to finish the app's own sign-in. */
   signingIn: boolean;
   continueWithWonder: WonderAccessContinue | null;
+  /** The domain's "Inactivity auto-logout" in minutes, or null when it is off or nobody is signed in. */
+  idleMinutes: number | null;
 }
 
 export interface WonderAccessSettings {
@@ -96,14 +162,16 @@ export interface WonderAccessOptions extends WonderAccessSettings {
 }
 
 export type WonderAccessResult =
-  | { response: Response; visitor?: undefined; signingIn?: undefined; continueWithWonder?: undefined; request?: undefined; finish?: undefined }
+  | { response: Response; visitor?: undefined; idleMinutes?: undefined; signingIn?: undefined; continueWithWonder?: undefined; request?: undefined; finish?: undefined }
   | {
       response?: undefined;
       visitor: WonderAccessVisitor | null;
+      /** The domain's "Inactivity auto-logout" in minutes, or null when it is off or nobody is signed in. */
+      idleMinutes: number | null;
       /** True while the person still has to finish the app's own sign-in. */
       signingIn: boolean;
       continueWithWonder: WonderAccessContinue | null;
-      /** The request for the app: no Wonder Access cookie, no identity header from outside, and the four `WonderAccessHandoffHeader`s while they apply. */
+      /** The request for the app: no Wonder Access cookie, no identity header from outside, the four `WonderAccessHandoffHeader`s while they apply, and the two `WonderAccessVerifiedHeader`s when "Signed headers" is on for the domain. */
       request: Request;
       /** Give it the app's answer, and send what it returns. */
       finish: (response: Response) => Promise<Response>;
@@ -113,10 +181,27 @@ export interface WonderAccessChecker {
   (request: Request): Promise<WonderAccessResult>;
   /** The app's own sign-in is done for the person behind this request. For a server that cannot set `x-wonder-access-signed-in` on its answer. */
   signedIn: (request: Request) => Promise<boolean>;
+  /**
+   * The app signed the person behind this request out: their Wonder Access session ends too. Add every line it gives
+   * as a `set-cookie` header on the app's answer. Null: BizConnect did not answer, and the session still stands.
+   * For a server that cannot set `x-wonder-access-signed-out` on its answer.
+   */
+  signedOut: (request: Request) => Promise<string[] | null>;
 }
 
 /** This file's version. BizConnect answers only a version it gave out that is still current. */
 export const WONDER_ACCESS_SDK: string;
+
+/**
+ * For a browser, not for the server. Signs the person out of Wonder Access
+ * after `minutes` (5 to 720) with no pointer, key, scroll or touch in any tab
+ * of this site: it posts to `/.wonder-access/sign-out`, sends the window the
+ * event `wonder-access:signed-out` and loads the page again. The navy bar
+ * already runs it, so only a page that gets no bar needs to call it, with the
+ * `idleMinutes` the server was given. BizConnect ends a session nobody used
+ * for that long whatever a browser does.
+ */
+export function wonderAccessIdleWatch(settings: { minutes: number }): void;
 
 /** The whole wrapper: put it in front of everything the server serves. */
 export function wonderAccess(options: WonderAccessOptions): (request: Request) => Promise<Response>;
