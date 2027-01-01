@@ -24,7 +24,12 @@
 // and path, and when, signed with HMAC-SHA256. The origin checks them with
 // verifyWonderAccessOrigin() below and refuses everything else. Its key comes
 // from wonderAccessOriginKey(): it is made from the app's secret key and the
-// host, so the origin never holds the secret key itself.
+// host, so the origin never holds the secret key itself. Each signed request
+// is taken once by a process; give `seen` a store that every instance shares.
+//
+// The visitor's address and country (cf-connecting-ip, cf-ipcountry) are told
+// to BizConnect only on Cloudflare, where the request carries Cloudflare's own
+// object. Anywhere else a visitor could write them, so they are left out.
 //
 // "Inactivity auto-logout" is the domain's own setting in the dashboard. The
 // navy bar carries its watcher, so a wrapped app has nothing to add. An app
@@ -38,7 +43,7 @@
 // domain's page in the dashboard.
 
 /** This file's version. It is sent, signed with the app's secret key, with every question. */
-export const WONDER_ACCESS_SDK = "1.8.0";
+export const WONDER_ACCESS_SDK = "1.9.0";
 
 const ASK = "https://api.wonderbizconnect.com/api/access/embed/v1";
 const OWN = "/.wonder-access";
@@ -62,6 +67,9 @@ const VERIFIED_SIGNATURE = "x-wonder-access-verified-signature";
 /** A signed request is good for this long, and may be this far ahead of the origin's clock. In seconds. */
 const VERIFIED_SECONDS = 60;
 const VERIFIED_AHEAD = 30;
+/** The signed requests this process already took, by host and nonce, each until it runs out. The oldest goes first when it is full. */
+const TAKEN = new Map();
+const TAKEN_MOST = 10000;
 /** Every Wonder Access cookie starts with this. The app never sees one and cannot set one. */
 const COOKIES = "__Host-wonder_access";
 const SIGNED_IN = "x-wonder-access-signed-in";
@@ -69,7 +77,9 @@ const SIGNED_IN = "x-wonder-access-signed-in";
 const SIGNED_OUT = "x-wonder-access-signed-out";
 const HOST = /^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/;
 /** What BizConnect is told about a request, with the browser's own "sec-" headers. Never the app's cookies, its address after "?" or its body. */
-const TOLD = ["accept", "accept-language", "origin", "upgrade", "user-agent", "cf-connecting-ip", "cf-ipcountry", "x-wonder-access-key"];
+const TOLD = ["accept", "accept-language", "origin", "upgrade", "user-agent", "x-wonder-access-key"];
+/** Told only on Cloudflare, which writes them itself. On any other server a visitor can send them. */
+const EDGE = ["cf-connecting-ip", "cf-ipcountry"];
 /** Headers that claim who someone is. A visitor can send any of them, so none reaches the app. */
 const IDENTITY = [/^x-wonder-/, /^x-forwarded-(user|email|groups|preferred-username)$/, /^x-remote-/, /^remote-user$/, /^x-auth-/, /^x-user(-.*)?$/];
 /** What BizConnect is told about the app's answer, when it asks. Never the answer itself. */
@@ -116,8 +126,11 @@ export async function wonderAccessOriginKey(settings) {
  * Null unless both headers are there, the signature is right for one of the
  * origin keys, the host, method and path are this request's, and it was
  * signed at most 60 seconds ago. Refuse a request that gives null.
- * `seen(nonce, until)`, when given, is asked once for each good request and
- * answers false for a nonce it was shown before: with it nothing is taken twice.
+ * Each signed request is taken once: this process remembers up to 10,000
+ * nonces until they run out, so a copy sent again gives null. An origin with
+ * more than one instance gives `seen(nonce, until)`, backed by a store they
+ * share (Redis, KV, D1): it is asked once for each good request, in place of
+ * the memory here, and answers false for a nonce it was shown before.
  */
 export async function verifyWonderAccessOrigin(request, settings) {
   try {
@@ -138,7 +151,18 @@ export async function verifyWonderAccessOrigin(request, settings) {
     if (typeof said.nonce !== "string" || !/^[0-9a-f]{32}$/.test(said.nonce)) return null;
     const visitor = said.visitor ?? null;
     if (visitor !== null && (typeof visitor !== "object" || typeof visitor.id !== "string" || visitor.id === "")) return null;
-    if (typeof settings.seen === "function" && (await settings.seen(said.nonce, said.time + VERIFIED_SECONDS + VERIFIED_AHEAD)) === false) return null;
+    const until = said.time + VERIFIED_SECONDS + VERIFIED_AHEAD;
+    if (typeof settings.seen === "function") {
+      if ((await settings.seen(said.nonce, until)) === false) return null;
+    } else {
+      const mine = `${host}\n${said.nonce}`;
+      if (TAKEN.has(mine)) return null;
+      for (const [one, ends] of TAKEN) {
+        if (ends >= now && TAKEN.size < TAKEN_MOST) break;
+        TAKEN.delete(one);
+      }
+      TAKEN.set(mine, until);
+    }
     return { visitor, host, method: said.method, path: said.path, signedAt: said.time, nonce: said.nonce };
   } catch {
     return null;
@@ -294,7 +318,7 @@ export function wonderAccessCheck(options) {
     }
   }
 
-  /** Where Cloudflare says the visitor is, from its own object on the request this server received. Never from a header. */
+  /** Where Cloudflare says the visitor is, from its own object on the request this server received. Never from a header. Null on a server that is not Cloudflare's. The sign-in email says it. */
   function place(request) {
     const cf = request.cf;
     if (typeof cf !== "object" || cf === null) return null;
@@ -310,21 +334,25 @@ export function wonderAccessCheck(options) {
     ])
       if (typeof cf[from] === "string" && cf[from] !== "") out[name] = cf[from].slice(0, 80);
     if (Number.isInteger(cf.asn) && cf.asn > 0) out.asn = `AS${cf.asn}`;
-    return Object.keys(out).length > 0 ? out : null;
+    return out;
   }
 
   function told(request, url) {
     const headers = {};
     let count = 0;
+    const where = place(request);
     request.headers.forEach((value, name) => {
-      if ((TOLD.includes(name) || name.startsWith("sec-")) && count < 40) {
+      if ((TOLD.includes(name) || (where !== null && EDGE.includes(name)) || name.startsWith("sec-")) && count < 40) {
         headers[name] = value.slice(0, 2000);
         count += 1;
       }
     });
     const ours = cookies(request, true);
     if (ours) headers["cookie"] = ours.slice(0, 8000);
-    return { v: 1, host: url.hostname.toLowerCase(), method: request.method, path: url.pathname.slice(0, 2000), headers };
+    const asked = { v: 1, host: url.hostname.toLowerCase(), method: request.method, path: url.pathname.slice(0, 2000), headers };
+    // With every question on Cloudflare: it is how BizConnect knows the address and country above are Cloudflare's.
+    if (where !== null) asked.place = where;
+    return asked;
   }
 
   async function check(request) {
@@ -360,12 +388,7 @@ export function wonderAccessCheck(options) {
     const asked = told(request, url);
     const own = url.pathname === OWN || url.pathname.startsWith(`${OWN}/`);
     // Only the blocker's own short calls carry a body to BizConnect. The app's never do.
-    if (own && request.method === "POST") {
-      asked.body = (await request.text()).slice(0, 2000);
-      // For the sign-in email: it says where the browser that signed in was.
-      const where = place(request);
-      if (where) asked.place = where;
-    }
+    if (own && request.method === "POST") asked.body = (await request.text()).slice(0, 2000);
     let answer = await ask(asked, own && request.method === "POST");
 
     // An allowed callback of this domain: BizConnect asked for the caller's token, and it alone may open the address.
