@@ -12,6 +12,41 @@ export interface WonderAccessVisitor {
   signedInAt: number;
   /** "wonder": a yes in the Wonder app. "email": a 6-digit code, which proves the address and nothing more. */
   method: "wonder" | "email" | "email_password" | "phone_password";
+  /**
+   * From 1.10.0, and only when the business has Custom Roles on in BizConnect:
+   * the business the domain belongs to, the custom roles this person holds in
+   * it and every permission of those roles, once, in order. Both lists are
+   * empty for a person with no role, and for one who passed with an email
+   * code or a password. Left out while Custom Roles is off. A custom role
+   * never lets anyone in: it describes a person who already was.
+   */
+  businessId?: string;
+  customRoles?: WonderAccessCustomRole[];
+  permissions?: string[];
+  /**
+   * Only in signed headers: true when the lists would have made the header
+   * longer than 3,500 characters, so they were left out whole. Never read it
+   * as "no permissions": ask `GET /.wonder-access/session` or BizConnect.
+   */
+  permissionsOmitted?: true;
+}
+
+/** One custom role of the business, as its admins named it. */
+export interface WonderAccessCustomRole {
+  slug: string;
+  name: string;
+  /** The role's key in an older system, when the business gave one. */
+  legacyKey: string | null;
+}
+
+/**
+ * What `GET /.wonder-access/session` answers for a signed-in visitor, from
+ * 1.10.0, never cached: who they are, and their custom roles and permissions
+ * when the business has Custom Roles on. 401 with `{ "visitor": null }` for
+ * anyone else. Same origin only.
+ */
+export interface WonderAccessSession {
+  visitor: { id: string; name: string; email: string; businessId?: string; customRoles?: WonderAccessCustomRole[]; permissions?: string[] } | null;
 }
 
 /** Set while the person may still use "Continue with Wonder". */
