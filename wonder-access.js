@@ -43,7 +43,7 @@
 // domain's page in the dashboard.
 
 /** This file's version. It is sent, signed with the app's secret key, with every question. */
-export const WONDER_ACCESS_SDK = "1.9.0";
+export const WONDER_ACCESS_SDK = "1.10.0";
 
 const ASK = "https://api.wonderbizconnect.com/api/access/embed/v1";
 const OWN = "/.wonder-access";
@@ -439,9 +439,10 @@ export function wonderAccessCheck(options) {
     // "Signed headers" is on for this domain: the origin can check that this request came through Wonder Access, for whom, and when.
     if (answer.sign === true) {
       const who = visitor === null ? null : { id: visitor.id, email: String(visitor.email ?? ""), name: String(visitor.name ?? ""), ekyc: visitor.ekyc === true, method: visitor.method ?? null, signedInAt: visitor.signedInAt ?? null };
-      const payload = base64url(
-        utf8.encode(JSON.stringify({ v: 1, host, method: request.method, path: url.pathname, time: Math.floor((options.now?.() ?? Date.now()) / 1000), nonce: hex(crypto.getRandomValues(new Uint8Array(16))), visitor: who })),
-      );
+      const seal = (visitor) => base64url(utf8.encode(JSON.stringify({ v: 1, host, method: request.method, path: url.pathname, time: Math.floor((options.now?.() ?? Date.now()) / 1000), nonce: hex(crypto.getRandomValues(new Uint8Array(16))), visitor })));
+      const businessId = visitor?.businessId;
+      let payload = seal(businessId ? { ...who, businessId, customRoles: visitor.customRoles, permissions: visitor.permissions } : who);
+      if (businessId && payload.length > 3500) payload = seal({ ...who, businessId, permissionsOmitted: true });
       originKeys[host] ??= wonderAccessOriginKey({ host, secretKey: options.secretKey });
       headers.set(VERIFIED, payload);
       headers.set(VERIFIED_SIGNATURE, base64url(await hmac(await originKeys[host], `wonder-access-verified\n${payload}`)));
