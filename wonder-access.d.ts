@@ -131,14 +131,84 @@ export interface WonderAccessOriginSettings {
   /** The time, in milliseconds since 1970. Left out: the server's own clock, which must be right to within 30 seconds. */
   now?: () => number;
   /**
-   * Remembers a nonce until `until` (seconds since 1970) and answers false when it was shown before.
+   * For an origin with more than one process, server or Worker isolate: a store they all share.
+   * It records the nonce and answers in one step, exactly `true` the first time and `false` when
+   * it was shown before. It is asked once for each good request, in place of the memory inside
+   * this process, and that memory is never used instead: any other answer, an error or a store
+   * that is too slow gives null. Make one with `createRedisSeenStore`, `createUpstashSeenStore`,
+   * `createD1SeenStore` or `createSupabaseSeenStore`, or write one over a Durable Object.
+   * Cloudflare Workers KV must not be used: it cannot take a nonce once.
    * Left out: each signed request is still taken once, by a memory inside this process of up to
-   * 10,000 nonces. That memory is not shared, so an origin with more than one instance should give
-   * a `seen` backed by a store they all share (Redis, KV, D1): without it, a request copied in
-   * transit can be sent once to each other instance for up to 60 seconds, to the same method and path.
+   * 10,000 nonces. That memory is not shared: a request copied in transit can be sent once to
+   * each other instance for up to 60 seconds, to the same method and path.
    */
-  seen?: (nonce: string, until: number) => boolean | Promise<boolean>;
+  seen?: WonderAccessSeen;
+  /** Refuse every request unless a shared `seen` is given. Set it on every origin with more than one instance. */
+  requireSharedSeen?: boolean;
+  /** Says this origin is one process on purpose: the memory inside it is enough, and the warning about it is not written. */
+  singleInstance?: boolean;
 }
+
+/** What `verifyWonderAccessOrigin` tells a `seen` beside the nonce. */
+export interface WonderAccessSeenContext {
+  /** The public host, in lower case. */
+  host: string;
+  /** The verifier's clock, in milliseconds since 1970. */
+  now: number;
+  /** How long to keep the nonce, in milliseconds. */
+  ttlMs: number;
+}
+
+/**
+ * Records the nonce if it is not there yet, in one step. `true`: first use. `false`: already used.
+ * `until` is in seconds since 1970. A `seen` written for two arguments keeps working.
+ */
+export type WonderAccessSeen = (nonce: string, until: number, context?: WonderAccessSeenContext) => boolean | Promise<boolean>;
+
+export interface WonderAccessSeenStoreOptions {
+  /** The start of every key. Left out: "wonder-access:seen:v1". Every instance of an origin must use the same one. */
+  prefix?: string;
+  /** How long the store may take, in milliseconds. Left out: 3000. A store that is later is an error, never a yes. */
+  timeoutMs?: number;
+  /** The clock for a call made without the verifier. The verifier gives its own. */
+  now?: () => number;
+  /** The host for a call made without the verifier. Given as well as the verifier's, the two must be the same. */
+  host?: string;
+}
+
+export interface WonderAccessHttpSeenStoreOptions extends WonderAccessSeenStoreOptions {
+  /** Left out: the server's own `fetch`. */
+  send?: typeof fetch;
+}
+
+export type WonderAccessRedis =
+  | { kind: "node-redis"; client: { set(key: string, value: string, options: { NX: true; PX: number }): unknown } }
+  | { kind: "ioredis"; client: { set(key: string, value: string, px: "PX", ttlMs: number, nx: "NX"): unknown } };
+
+/**
+ * A shared `seen` kept in Redis: one `SET key 1 NX PX ttl` for each signed request.
+ * Use a database of its own with `maxmemory-policy noeviction`.
+ */
+export function createRedisSeenStore(redis: WonderAccessRedis, options?: WonderAccessSeenStoreOptions): WonderAccessSeen;
+
+/** A shared `seen` kept in Upstash Redis over its REST address, which must be https. */
+export function createUpstashSeenStore(options: WonderAccessHttpSeenStoreOptions & { url: string; token: string }): WonderAccessSeen;
+
+/**
+ * A shared `seen` kept in the origin's own Cloudflare D1 database, in the table `wonder_access_seen`.
+ * Give the D1 binding, or a session opened with "first-primary".
+ */
+export function createD1SeenStore(
+  db: { prepare(sql: string): { bind(...values: (string | number)[]): { all(): Promise<{ success?: boolean; results?: unknown[] }> } } },
+  options?: WonderAccessSeenStoreOptions,
+): WonderAccessSeen;
+
+/**
+ * A shared `seen` kept in the origin owner's own Supabase project, through the function
+ * `public.wonder_access_claim_seen`. `secretKey` is the project's secret or service-role key,
+ * on the server only; a publishable key is refused.
+ */
+export function createSupabaseSeenStore(options: WonderAccessHttpSeenStoreOptions & { url: string; secretKey: string }): WonderAccessSeen;
 
 /**
  * The key an origin checks signed headers with: 64 hex characters, made from
@@ -151,8 +221,9 @@ export function wonderAccessOriginKey(settings: { host: string; secretKey: strin
  * For an origin behind the wrapper: who Wonder Access let in for this very
  * request, or null. Refuse a request that gives null, so nobody can reach the
  * origin around Wonder Access. The same signed request gives null the second
- * time: replay protection is on by default for each instance, and `seen`
- * makes it hold across instances.
+ * time: replay protection is on by default for each instance, and a shared
+ * `seen` makes it hold across instances. From 1.11.0 a `seen` must answer
+ * exactly `true`, and one that is not a function gives null.
  */
 export function verifyWonderAccessOrigin(
   request: { url: string; method: string; headers: { get(name: string): string | null } },

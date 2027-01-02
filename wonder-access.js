@@ -25,7 +25,11 @@
 // verifyWonderAccessOrigin() below and refuses everything else. Its key comes
 // from wonderAccessOriginKey(): it is made from the app's secret key and the
 // host, so the origin never holds the secret key itself. Each signed request
-// is taken once by a process; give `seen` a store that every instance shares.
+// is taken once by a process. An origin on more than one process, server or
+// Worker isolate gives `seen` a store they all share, made by one of
+// createRedisSeenStore(), createUpstashSeenStore(), createD1SeenStore() or
+// createSupabaseSeenStore() below, and sets requireSharedSeen: true. Workers
+// KV is not such a store: it cannot take a nonce once.
 //
 // The visitor's address and country (cf-connecting-ip, cf-ipcountry) are told
 // to BizConnect only on Cloudflare, where the request carries Cloudflare's own
@@ -43,7 +47,7 @@
 // domain's page in the dashboard.
 
 /** This file's version. It is sent, signed with the app's secret key, with every question. */
-export const WONDER_ACCESS_SDK = "1.10.0";
+export const WONDER_ACCESS_SDK = "1.11.0";
 
 const ASK = "https://api.wonderbizconnect.com/api/access/embed/v1";
 const OWN = "/.wonder-access";
@@ -70,6 +74,15 @@ const VERIFIED_AHEAD = 30;
 /** The signed requests this process already took, by host and nonce, each until it runs out. The oldest goes first when it is full. */
 const TAKEN = new Map();
 const TAKEN_MOST = 10000;
+/** Said once by a loaded copy of this file, the first time it takes a signed request with the memory of its own process. */
+const ONE_PROCESS =
+  "Wonder Access: verifyWonderAccessOrigin remembers signed requests only in this process. If this origin runs on more than one process, server or Worker isolate, pass a shared seen store. For a single process, set singleInstance: true to silence this warning.";
+let warned = false;
+/** For the shared stores below: the start of every key, how long a store may take, and the longest a nonce is ever kept. In milliseconds. */
+const SEEN_PREFIX = "wonder-access:seen:v1";
+const SEEN_TIMEOUT = 3000;
+const SEEN_LONGEST = 125000;
+const NONCE = /^[0-9a-f]{32}$/;
 /** Every Wonder Access cookie starts with this. The app never sees one and cannot set one. */
 const COOKIES = "__Host-wonder_access";
 const SIGNED_IN = "x-wonder-access-signed-in";
@@ -127,10 +140,18 @@ export async function wonderAccessOriginKey(settings) {
  * origin keys, the host, method and path are this request's, and it was
  * signed at most 60 seconds ago. Refuse a request that gives null.
  * Each signed request is taken once: this process remembers up to 10,000
- * nonces until they run out, so a copy sent again gives null. An origin with
- * more than one instance gives `seen(nonce, until)`, backed by a store they
- * share (Redis, KV, D1): it is asked once for each good request, in place of
- * the memory here, and answers false for a nonce it was shown before.
+ * nonces until they run out, so a copy sent again gives null. That memory is
+ * one process's own, and the first use of it says so once with console.warn
+ * unless `singleInstance: true`.
+ * An origin with more than one instance gives `seen(nonce, until, context)`,
+ * backed by a store they share: it is asked once for each good request, in
+ * place of the memory here, and must record the nonce and answer in one step,
+ * exactly true the first time and false for a nonce it was shown before.
+ * Anything else it answers, an error or a store that is too slow gives null;
+ * the memory here is never used in its place. The stores below do this for
+ * Redis, Upstash, Cloudflare D1 and Supabase. `requireSharedSeen: true`
+ * gives null whenever no `seen` was given. Workers KV cannot take a nonce
+ * once and must not be used.
  */
 export async function verifyWonderAccessOrigin(request, settings) {
   try {
@@ -146,15 +167,30 @@ export async function verifyWonderAccessOrigin(request, settings) {
     const said = JSON.parse(new TextDecoder().decode(Uint8Array.from(raw, (letter) => letter.charCodeAt(0))));
     if (typeof said !== "object" || said === null || said.v !== 1 || said.host !== host) return null;
     if (said.method !== request.method || said.path !== new URL(request.url).pathname) return null;
-    const now = Math.floor((settings.now?.() ?? Date.now()) / 1000);
+    const clock = () => settings.now?.() ?? Date.now();
+    const started = clock();
+    const now = Math.floor(started / 1000);
     if (!Number.isInteger(said.time) || said.time > now + VERIFIED_AHEAD || now - said.time > VERIFIED_SECONDS) return null;
     if (typeof said.nonce !== "string" || !/^[0-9a-f]{32}$/.test(said.nonce)) return null;
     const visitor = said.visitor ?? null;
     if (visitor !== null && (typeof visitor !== "object" || typeof visitor.id !== "string" || visitor.id === "")) return null;
     const until = said.time + VERIFIED_SECONDS + VERIFIED_AHEAD;
-    if (typeof settings.seen === "function") {
-      if ((await settings.seen(said.nonce, until)) === false) return null;
+    const shared = settings.seen;
+    if (shared !== undefined && typeof shared !== "function") return null;
+    for (const flag of [settings.requireSharedSeen, settings.singleInstance]) if (flag !== undefined && typeof flag !== "boolean") return null;
+    if (settings.requireSharedSeen === true && (shared === undefined || settings.singleInstance === true)) return null;
+    const ttlMs = Math.ceil((until + 1) * 1000 - started);
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) return null;
+    if (shared !== undefined) {
+      if ((await shared(said.nonce, until, { host, now: started, ttlMs })) !== true) return null;
+      if (!(Math.floor(clock() / 1000) - said.time <= VERIFIED_SECONDS)) return null;
     } else {
+      if (!warned && settings.singleInstance !== true) {
+        warned = true;
+        try {
+          console.warn(ONE_PROCESS);
+        } catch {}
+      }
       const mine = `${host}\n${said.nonce}`;
       if (TAKEN.has(mine)) return null;
       for (const [one, ends] of TAKEN) {
@@ -167,6 +203,167 @@ export async function verifyWonderAccessOrigin(request, settings) {
   } catch {
     return null;
   }
+}
+
+/** What every shared store below checks before it asks anything, and the time it gives the store to answer. */
+function seenStore(name, options, claim) {
+  const given = options ?? {};
+  const prefix = given.prefix ?? SEEN_PREFIX;
+  const timeoutMs = given.timeoutMs ?? SEEN_TIMEOUT;
+  const own = given.host === undefined ? undefined : String(given.host).trim().toLowerCase();
+  if (typeof given !== "object") throw new Error(`Wonder Access: ${name} needs its options as an object.`);
+  if (typeof prefix !== "string" || !/^[A-Za-z0-9:_-]{1,100}$/.test(prefix)) throw new Error(`Wonder Access: ${name} needs a prefix of 1 to 100 letters, digits, ":", "_" or "-".`);
+  if (typeof timeoutMs !== "number" || !Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error(`Wonder Access: ${name} needs timeoutMs as a number of milliseconds above 0.`);
+  if (given.now !== undefined && typeof given.now !== "function") throw new Error(`Wonder Access: ${name} needs now as a function.`);
+  if (own !== undefined && !HOST.test(own)) throw new Error(`Wonder Access: ${name} needs host as the public host people type.`);
+  return async (nonce, until, context) => {
+    if (typeof nonce !== "string" || !NONCE.test(nonce)) throw new Error(`Wonder Access: ${name} was given something that is not a nonce.`);
+    let host = own;
+    let ttlMs;
+    if (context === undefined) {
+      if (own === undefined) throw new Error(`Wonder Access: ${name} needs host when it is called without verifyWonderAccessOrigin.`);
+      ttlMs = Math.ceil((until + 1) * 1000 - (given.now?.() ?? Date.now()));
+    } else {
+      host = String(context?.host ?? "").trim().toLowerCase();
+      if (own !== undefined && own !== host) throw new Error(`Wonder Access: ${name} was made for another host.`);
+      ttlMs = context?.ttlMs;
+    }
+    if (!HOST.test(host)) throw new Error(`Wonder Access: ${name} was given something that is not a host.`);
+    if (!Number.isInteger(ttlMs) || ttlMs <= 0 || ttlMs > SEEN_LONGEST) throw new Error(`Wonder Access: ${name} was asked to keep a nonce for a time it does not allow.`);
+    const key = `${prefix}:${host}:${nonce}`;
+    const stop = new AbortController();
+    let timer;
+    try {
+      const late = new Promise((_, refuse) => {
+        timer = setTimeout(() => {
+          stop.abort();
+          refuse(new Error(`Wonder Access: ${name} did not answer in time.`));
+        }, timeoutMs);
+      });
+      const first = await Promise.race([Promise.resolve().then(() => claim(key, ttlMs, stop.signal)), late]);
+      if (first !== true && first !== false) throw new Error(`Wonder Access: ${name} gave an answer that cannot be read.`);
+      return first;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+/** An https address with no name, password, "?" or "#" in it, without its last "/". Never put in an error: it may hold what must stay private. */
+function seenAddress(name, url) {
+  let at = null;
+  try {
+    at = typeof url === "string" ? new URL(url) : null;
+  } catch {}
+  if (at === null || at.protocol !== "https:" || at.username !== "" || at.password !== "" || url.includes("?") || url.includes("#")) {
+    throw new Error(`Wonder Access: ${name} needs url as an https address with no name, password, "?" or "#".`);
+  }
+  return `${at.origin}${at.pathname}`.replace(/\/+$/, "");
+}
+
+/** One POST, never sent again and never following a redirect, so the key goes nowhere else. Anything but a 2xx answer with JSON is an error. */
+function seenPost(name, options) {
+  const send = options.send ?? ((...sent) => fetch(...sent));
+  if (typeof send !== "function") throw new Error(`Wonder Access: ${name} needs send as a function like fetch.`);
+  return async (address, headers, body, signal) => {
+    const response = await send(address, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body), redirect: "manual", signal });
+    if (response.ok !== true) throw new Error(`Wonder Access: ${name} was answered with status ${response.status}.`);
+    return JSON.parse(await response.text());
+  };
+}
+
+const seenSecret = (name, what, value) => {
+  if (typeof value !== "string" || !/^[\x21-\x7e]+$/.test(value)) throw new Error(`Wonder Access: ${name} needs ${what}.`);
+  return value;
+};
+
+/**
+ * A shared `seen` for verifyWonderAccessOrigin, kept in Redis: one
+ * `SET key 1 NX PX ttl` for each signed request. `redis` names the client:
+ * `{ kind: "node-redis", client }` or `{ kind: "ioredis", client }`.
+ * Use a database of its own with `maxmemory-policy noeviction`: a nonce that
+ * Redis drops early can be taken again.
+ */
+export function createRedisSeenStore(redis, options) {
+  const name = "createRedisSeenStore";
+  const kind = redis?.kind;
+  const client = redis?.client;
+  if ((kind !== "node-redis" && kind !== "ioredis") || typeof client?.set !== "function") {
+    throw new Error(`Wonder Access: ${name} needs { kind: "node-redis" or "ioredis", client }.`);
+  }
+  return seenStore(name, options, async (key, ttlMs) => {
+    const said = kind === "node-redis" ? await client.set(key, "1", { NX: true, PX: ttlMs }) : await client.set(key, "1", "PX", ttlMs, "NX");
+    if (said === "OK") return true;
+    if (said === null) return false;
+    throw new Error(`Wonder Access: ${name} gave an answer that cannot be read.`);
+  });
+}
+
+/**
+ * A shared `seen` for verifyWonderAccessOrigin, kept in Upstash Redis over
+ * its REST address: one `["SET", key, "1", "NX", "PX", ttl]` for each signed
+ * request. `url` and `token` are the database's REST URL and token.
+ */
+export function createUpstashSeenStore(options) {
+  const name = "createUpstashSeenStore";
+  const address = seenAddress(name, options?.url);
+  const token = seenSecret(name, "token", options.token);
+  const post = seenPost(name, options);
+  return seenStore(name, options, async (key, ttlMs, signal) => {
+    const said = await post(address, { authorization: `Bearer ${token}` }, ["SET", key, "1", "NX", "PX", ttlMs], signal);
+    if (typeof said !== "object" || said === null || Array.isArray(said) || Object.hasOwn(said, "error") || !Object.hasOwn(said, "result")) {
+      throw new Error(`Wonder Access: ${name} gave an answer that cannot be read.`);
+    }
+    if (said.result === "OK") return true;
+    if (said.result === null) return false;
+    throw new Error(`Wonder Access: ${name} gave an answer that cannot be read.`);
+  });
+}
+
+const D1_CLAIM =
+  "INSERT INTO wonder_access_seen (key, expires_at) VALUES (?1, CAST(unixepoch('subsec') * 1000 AS INTEGER) + ?2) ON CONFLICT(key) DO UPDATE SET expires_at = excluded.expires_at WHERE wonder_access_seen.expires_at <= CAST(unixepoch('subsec') * 1000 AS INTEGER) RETURNING key";
+
+/**
+ * A shared `seen` for verifyWonderAccessOrigin, kept in the origin's own
+ * Cloudflare D1 database: one INSERT ... RETURNING for each signed request.
+ * `db` is the D1 binding, or a session opened with "first-primary". Make the
+ * table once:
+ *   CREATE TABLE wonder_access_seen (key TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
+ *   CREATE INDEX wonder_access_seen_expires_at ON wonder_access_seen (expires_at);
+ * and empty it from time to time:
+ *   DELETE FROM wonder_access_seen WHERE expires_at <= CAST(unixepoch('subsec') * 1000 AS INTEGER)
+ */
+export function createD1SeenStore(db, options) {
+  const name = "createD1SeenStore";
+  if (typeof db?.prepare !== "function") throw new Error(`Wonder Access: ${name} needs the D1 database binding.`);
+  return seenStore(name, options, async (key, ttlMs) => {
+    const said = await db.prepare(D1_CLAIM).bind(key, ttlMs).all();
+    const rows = said?.results;
+    if (typeof said !== "object" || said === null || said.success === false || !Array.isArray(rows)) throw new Error(`Wonder Access: ${name} gave an answer that cannot be read.`);
+    if (rows.length === 0) return false;
+    if (rows.length === 1 && rows[0]?.key === key) return true;
+    throw new Error(`Wonder Access: ${name} gave an answer that cannot be read.`);
+  });
+}
+
+/**
+ * A shared `seen` for verifyWonderAccessOrigin, kept in the origin owner's
+ * own Supabase project: one call of the function
+ * `public.wonder_access_claim_seen(p_key, p_ttl_ms)` for each signed request.
+ * Its SQL is in the Wonder Access guide. `url` is the project's address and
+ * `secretKey` its secret key or its older service-role key, on the server
+ * only. A publishable key is refused. The key is always sent as `apikey`,
+ * and as a bearer too only when it is an older key, which is a signed token.
+ */
+export function createSupabaseSeenStore(options) {
+  const name = "createSupabaseSeenStore";
+  const address = `${seenAddress(name, options?.url)}/rest/v1/rpc/wonder_access_claim_seen`;
+  const secretKey = seenSecret(name, "secretKey", options.secretKey);
+  if (secretKey.startsWith("sb_publishable_")) throw new Error(`Wonder Access: ${name} needs the secret key, not a publishable key.`);
+  const older = /^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(secretKey);
+  const headers = older ? { apikey: secretKey, authorization: `Bearer ${secretKey}` } : { apikey: secretKey };
+  const post = seenPost(name, options);
+  return seenStore(name, options, (key, ttlMs, signal) => post(address, headers, { p_key: key, p_ttl_ms: ttlMs }, signal));
 }
 
 /**
